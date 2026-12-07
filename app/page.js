@@ -9,7 +9,8 @@ const COUNTRY_CONFIG = {
     name: 'Estonia',
     flag: '🇪🇪',
     // 2026 Calendar
-    publicHolidays: 12, // New Year, Independence Day, Good Friday, Easter, Spring Day, Pentecost, Victory Day, Midsummer Eve, Midsummer Day, Independence Restoration Day, Christmas Eve, Christmas Day, Boxing Day
+    publicHolidays: 12, // New Year, Independence Day, Good Friday, Easter Sunday, Spring Day, Pentecost, Victory Day, Midsummer Day, Independence Restoration Day, Christmas Eve, Christmas Day, Boxing Day
+    weekdayHolidays: 9, // 2026: Easter Sunday, Pentecost (Sun) and 26 Dec (Sat) fall on weekends
     minVacation: 28, // Calendar days (includes weekends) = ~20 working days
     vacationWorkingDays: 20, // Actual working days of vacation
     // 2026 Tax Rates
@@ -25,7 +26,8 @@ const COUNTRY_CONFIG = {
     name: 'Latvia',
     flag: '🇱🇻',
     // 2026 Calendar
-    publicHolidays: 15, // Including substitute days
+    publicHolidays: 15, // Incl. Easter Sunday, Mother's Day, Pentecost (always Sundays)
+    weekdayHolidays: 11, // 2026: 1 Jan, 3 Apr, 6 Apr, 1 May, 4 May, 23 Jun, 24 Jun, 18 Nov, 24 Dec, 25 Dec, 31 Dec
     minVacation: 20, // Working days minimum
     vacationWorkingDays: 20,
     // 2026 Tax Rates
@@ -39,22 +41,23 @@ const COUNTRY_CONFIG = {
     name: 'Lithuania',
     flag: '🇱🇹',
     // 2026 Calendar
-    publicHolidays: 14,
+    publicHolidays: 16,
+    weekdayHolidays: 10, // 2026: 1 Jan, 16 Feb, 11 Mar, 6 Apr, 1 May, 24 Jun, 6 Jul, 2 Nov, 24 Dec, 25 Dec
     minVacation: 20, // Working days minimum
     vacationWorkingDays: 20,
     // 2026 Tax Rates
-    incomeTax: 0.20, // 20% up to 60 avg salaries (~€138,729), 32% above
-    basicExemption: 540, // NPD ~€540 (calculated via formula)
+    incomeTax: 0.20, // 20% standard rate; 25% / 32% apply only to high annual income (not modelled)
+    basicExemption: 747, // Max NPD 2026, reduced by formula above minimum wage
+    npdMinWage: 1153, // 2026 minimum monthly wage (MMA)
+    npdCoefficient: 0.49,
     employeeSSC: 0.195, // Includes 6.98% health insurance
     // Employer rates (much lower than EE/LV)
+    // 1.77% total = 1.45% Sodra + 0.16% Guarantee Fund + 0.16% Long-Term Employment Fund
     employerSocialTax: 0.0177,
-    employerGuaranteeFund: 0.0016,
-    employerLongTermFund: 0.0016,
   },
 };
 
-// 2026 has 366 days (leap year check: 2026 is not a leap year, so 365 days)
-// Actually 2026 is not a leap year, so 365 days
+// 2026 is not a leap year: 365 days, of which 104 are weekend days (261 weekdays)
 const YEAR_DAYS = 365;
 const WEEKEND_DAYS = 104; // 52 weeks × 2 days
 
@@ -72,13 +75,18 @@ export default function HourlyWageConverter() {
     const pension = pensionRate !== '' ? parseFloat(pensionRate) : 0.02;
 
     // Working time calculation
-    const workingDays = YEAR_DAYS - WEEKEND_DAYS - config.publicHolidays - config.vacationWorkingDays;
+    // Only public holidays that fall on weekdays reduce working days
+    // (weekend holidays are already inside WEEKEND_DAYS)
+    const workingDays = YEAR_DAYS - WEEKEND_DAYS - config.weekdayHolidays - config.vacationWorkingDays;
     const hoursPerDay = hours / 5;
     const workingHours = workingDays * hoursPerDay;
     
-    // Gross pay
+    // Gross pay = pay for hours worked + vacation pay
+    // Vacation pay is estimated at the regular daily rate (average pay) for each vacation working day
     const dailyRate = rate * hoursPerDay;
-    const annualGross = rate * workingHours;
+    const workedPay = rate * workingHours;
+    const vacationPay = dailyRate * config.vacationWorkingDays;
+    const annualGross = workedPay + vacationPay;
     const monthlyGross = annualGross / 12;
 
     // Net calculation (employee take-home)
@@ -86,11 +94,12 @@ export default function HourlyWageConverter() {
     let deductions = {};
 
     if (country === 'EE') {
-      // Estonia: Income tax on (gross - exemption), plus unemployment and pension
-      const taxableIncome = Math.max(0, monthlyGross - config.basicExemption);
-      const incomeTax = taxableIncome * config.incomeTax;
+      // Estonia: unemployment and pension are deducted first,
+      // then income tax on (gross - unemployment - pension - exemption)
       const unemployment = monthlyGross * config.employeeUnemployment;
       const pensionContrib = monthlyGross * pension;
+      const taxableIncome = Math.max(0, monthlyGross - unemployment - pensionContrib - config.basicExemption);
+      const incomeTax = taxableIncome * config.incomeTax;
       
       netMonthly = monthlyGross - incomeTax - unemployment - pensionContrib;
       deductions = {
@@ -112,16 +121,18 @@ export default function HourlyWageConverter() {
         total: incomeTax + socialContrib,
       };
     } else {
-      // Lithuania: Social contributions (19.5%) then income tax (20%) on remaining
+      // Lithuania: social contributions (19.5%) and income tax (20%) are BOTH calculated from gross.
+      // Income tax base = gross - NPD (social contributions are not deductible)
       const socialContrib = monthlyGross * config.employeeSSC;
-      // NPD formula: €540 - 0.19 × (Annual Income - €6,768) / 12
-      // Simplified: use basic exemption if income is low enough
-      const annualForNPD = monthlyGross * 12;
-      let npd = 540;
-      if (annualForNPD > 6768) {
-        npd = Math.max(0, 540 - 0.19 * (annualForNPD - 6768) / 12);
-      }
-      const taxableIncome = Math.max(0, monthlyGross - socialContrib - npd);
+      // 2026 NPD formula: €747 - 0.49 × (monthly gross - €1,153), max €747, min €0
+      const npd = Math.min(
+        monthlyGross,
+        Math.max(0, Math.min(
+          config.basicExemption,
+          config.basicExemption - config.npdCoefficient * (monthlyGross - config.npdMinWage)
+        ))
+      );
+      const taxableIncome = Math.max(0, monthlyGross - npd);
       const incomeTax = taxableIncome * config.incomeTax;
       
       netMonthly = monthlyGross - incomeTax - socialContrib;
@@ -140,8 +151,6 @@ export default function HourlyWageConverter() {
     let employerRate = config.employerSocialTax;
     if (country === 'EE') {
       employerRate += config.employerUnemployment;
-    } else if (country === 'LT') {
-      employerRate += config.employerGuaranteeFund + config.employerLongTermFund;
     }
     const monthlyEmployerCost = monthlyGross * (1 + employerRate);
     const annualEmployerCost = annualGross * (1 + employerRate);
@@ -151,6 +160,8 @@ export default function HourlyWageConverter() {
       workingHours,
       hoursPerDay,
       dailyRate,
+      workedPay,
+      vacationPay,
       monthlyGross,
       annualGross,
       netMonthly,
@@ -304,8 +315,9 @@ export default function HourlyWageConverter() {
                 <div className="text-lg font-semibold text-slate-800">{WEEKEND_DAYS}</div>
               </div>
               <div>
-                <div className="text-slate-600">Public Holidays</div>
-                <div className="text-lg font-semibold text-slate-800">{config.publicHolidays}</div>
+                <div className="text-slate-600">Holidays on Weekdays</div>
+                <div className="text-lg font-semibold text-slate-800">{config.weekdayHolidays}</div>
+                <div className="text-xs text-slate-500">of {config.publicHolidays} public holidays</div>
               </div>
               <div>
                 <div className="text-slate-600">Vacation Days</div>
@@ -323,7 +335,7 @@ export default function HourlyWageConverter() {
             <SimpleRow 
               label="Working Days per Year" 
               value={calculations.workingDays.toFixed(0)}
-              info="After weekends, holidays, and vacation"
+              info="After weekends, weekday public holidays, and vacation"
             />
             <SimpleRow 
               label="Working Hours per Year" 
@@ -335,13 +347,23 @@ export default function HourlyWageConverter() {
               value={formatCurrency(calculations.dailyRate)}
               info={`€${parseFloat(hourlyRate) || 0}/hour × ${calculations.hoursPerDay.toFixed(1)} hours/day`}
             />
+            <SimpleRow 
+              label="Pay for Hours Worked (annual)" 
+              value={formatCurrency(calculations.workedPay)}
+              info={`€${parseFloat(hourlyRate) || 0}/hour × ${calculations.workingHours.toFixed(0)} hours`}
+            />
+            <SimpleRow 
+              label="Vacation Pay (annual, estimate)" 
+              value={formatCurrency(calculations.vacationPay)}
+              info={`${config.vacationWorkingDays} vacation days × ${formatCurrency(calculations.dailyRate)} daily rate`}
+            />
           </div>
 
           <div className="mb-8">
             <h3 className="text-lg font-medium text-slate-800 mb-4">Compensation Summary</h3>
             <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
               <SummaryCard 
-                title="Gross Pay"
+                title="Gross Pay (incl. vacation pay)"
                 monthly={calculations.monthlyGross}
                 annual={calculations.annualGross}
                 bgColor="bg-slate-800"
@@ -454,7 +476,7 @@ export default function HourlyWageConverter() {
                 <div className="text-xs text-blue-600">
                   {country === 'EE' && "33% social + 0.8% unemployment"}
                   {country === 'LV' && "23.59% social contributions"}
-                  {country === 'LT' && "1.77% + 0.32% funds"}
+                  {country === 'LT' && "1.77% incl. 0.32% funds"}
                 </div>
               </div>
             </div>
@@ -462,8 +484,9 @@ export default function HourlyWageConverter() {
 
           <div className="mt-8 pt-6 border-t border-slate-200">
             <p className="text-xs text-slate-500 text-center">
-              Calculations based on 2026 calendar with {config.publicHolidays} public holidays 
+              Calculations based on 2026 calendar with {config.weekdayHolidays} public holidays falling on weekdays 
               and {config.vacationWorkingDays} vacation days for {config.name}. 
+              Gross pay includes vacation pay, estimated at the regular daily rate. 
               Tax calculations use standard employee rates. 
               {country === 'EE' && ' Does not account for shortened pre-holiday working days.'}
               {country === 'LT' && ' NPD calculated using 2026 formula.'}
